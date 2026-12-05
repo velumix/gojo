@@ -1,4 +1,4 @@
-name: Windows installer
+name: Windows installer & release
 
 on:
   workflow_dispatch:
@@ -6,10 +6,13 @@ on:
       version:
         description: Version shown by the installer
         required: true
-        default: 0.1.0
+        default: 0.2.0
   push:
     tags:
       - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -22,7 +25,7 @@ jobs:
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --yes --no-progress
-      - name: Build installer
+      - name: Build binary, installer, and checksums
         shell: pwsh
         env:
           INSTALLER_VERSION: ${{ github.event.inputs.version || github.ref_name }}
@@ -31,6 +34,23 @@ jobs:
           .\build-installer.ps1 -Version $version
       - uses: actions/upload-artifact@v4
         with:
-          name: gojo-windows-installer
-          path: dist/Gojo-Setup-*-win64.exe
+          name: gojo-windows-release
+          path: |
+            dist/Gojo-Setup-*-win64.exe
+            dist/gojo-windows-amd64.exe
+            dist/checksums.txt
           if-no-files-found: error
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $assets = Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName }
+          gh release view $env:TAG_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG_NAME @assets --clobber
+          } else {
+            gh release create $env:TAG_NAME @assets --title "Gojo $env:TAG_NAME" --generate-notes
+          }

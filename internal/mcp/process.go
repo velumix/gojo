@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -15,9 +17,11 @@ import (
 )
 
 const (
-	startupTimeout = 5 * time.Second
+	startupTimeout = 8 * time.Second
 	toolTimeout    = 45 * time.Second
 )
+
+const defaultInitParams = `{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"gojo","version":"0.2.0"}}`
 
 type Process struct {
 	cmd       *exec.Cmd
@@ -31,8 +35,31 @@ type Process struct {
 	nextID    int
 }
 
+// MCPBatPath returns the expected path to Roblox Studio's built-in mcp.bat launcher.
+func MCPBatPath() string {
+	return filepath.Join(os.Getenv("LOCALAPPDATA"), "Roblox", "mcp.bat")
+}
+
+// NewProcessFromPipes wraps pre-connected pipes as a Process (useful for testing).
+func NewProcessFromPipes(stdin io.WriteCloser, stdout io.ReadCloser) *Process {
+	return &Process{
+		stdin:  stdin,
+		stdout: stdout,
+		reader: bufio.NewReader(stdout),
+		done:   make(chan struct{}),
+		nextID: 2,
+	}
+}
+
 // Start launches Roblox's built-in Studio MCP server without opening a window.
 func Start() (*Process, error) {
+	batPath := MCPBatPath()
+	if batPath != "" {
+		if _, err := os.Stat(batPath); err != nil {
+			return nil, fmt.Errorf("Roblox MCP launcher not found at %s (is Roblox Studio installed?): %w", batPath, err)
+		}
+	}
+
 	cmd := platform.HiddenCommand(
 		"cmd.exe",
 		"/c",
@@ -72,20 +99,29 @@ func Start() (*Process, error) {
 }
 
 func (p *Process) Initialize() error {
+	return p.InitializeWithParams(json.RawMessage(defaultInitParams), true)
+}
+
+func (p *Process) InitializeWithParams(params json.RawMessage, sendInitialized bool) error {
 	p.callMu.Lock()
 	defer p.callMu.Unlock()
 
+	if len(params) == 0 {
+		params = json.RawMessage(defaultInitParams)
+	}
+
+	id := protocol.IntID(1)
 	request := protocol.Message{
 		JSONRPC: "2.0",
-		ID:      1,
+		ID:      id,
 		Method:  "initialize",
-		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"gojo","version":"0.1.0"}}`),
+		Params:  params,
 	}
 	if err := WriteJSONLine(p.stdin, request); err != nil {
 		return fmt.Errorf("send MCP initialize: %w", err)
 	}
 
-	response, err := p.readResponseLocked(1, startupTimeout)
+	response, err := p.readResponseLocked(id, startupTimeout)
 	if err != nil {
 		return fmt.Errorf("read MCP initialize: %w", err)
 	}
@@ -93,14 +129,47 @@ func (p *Process) Initialize() error {
 		return fmt.Errorf("MCP initialize failed: %s", response.Error.Message)
 	}
 
-	if err := WriteJSONLine(p.stdin, protocol.Message{
-		JSONRPC: "2.0",
-		Method:  "notifications/initialized",
-		Params:  json.RawMessage(`{}`),
-	}); err != nil {
-		return fmt.Errorf("send MCP initialized notification: %w", err)
+	if sendInitialized {
+		if err := WriteJSONLine(p.stdin, protocol.Message{
+			JSONRPC: "2.0",
+			Method:  "notifications/initialized",
+			Params:  json.RawMessage(`{}`),
+		}); err != nil {
+			return fmt.Errorf("send MCP initialized notification: %w", err)
+		}
 	}
 	return nil
+}
+
+func (p *Process) ListTools() ([]protocol.ToolDefinition, error) {
+	p.callMu.Lock()
+	defer p.callMu.Unlock()
+
+	id := protocol.IntID(p.nextID)
+	p.nextID++
+	if err := WriteJSONLine(p.stdin, protocol.Message{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  "tools/list",
+		Params:  json.RawMessage(`{}`),
+	}); err != nil {
+		return nil, fmt.Errorf("send tools/list: %w", err)
+	}
+
+	response, err := p.readResponseLocked(id, toolTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("read tools/list response: %w", err)
+	}
+	if response.Error != nil {
+		return nil, fmt.Errorf("tools/list failed: %s", response.Error.Message)
+	}
+	var result struct {
+		Tools []protocol.ToolDefinition `json:"tools"`
+	}
+	if err := json.Unmarshal(response.Result, &result); err != nil {
+		return nil, fmt.Errorf("parse tools/list result: %w", err)
+	}
+	return result.Tools, nil
 }
 
 func (p *Process) CallTool(name string, arguments map[string]any) (protocol.ToolResult, error) {
@@ -120,7 +189,7 @@ func (p *Process) CallTool(name string, arguments map[string]any) (protocol.Tool
 		return protocol.ToolResult{}, fmt.Errorf("encode %s request: %w", name, err)
 	}
 
-	id := p.nextID
+	id := protocol.IntID(p.nextID)
 	p.nextID++
 	if err := WriteJSONLine(p.stdin, protocol.Message{
 		JSONRPC: "2.0",
@@ -163,13 +232,18 @@ func parseToolResult(name string, response protocol.Message) (protocol.ToolResul
 	return result, nil
 }
 
-func (p *Process) readResponseLocked(expectedID int, timeout time.Duration) (protocol.Message, error) {
+func (p *Process) readResponseLocked(expectedID json.RawMessage, timeout time.Duration) (protocol.Message, error) {
+	deadline := time.Now().Add(timeout)
 	for {
-		message, err := readJSONLine(p.reader, timeout)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return protocol.Message{}, errors.New("timed out")
+		}
+		message, err := readJSONLine(p.reader, remaining, p.done)
 		if err != nil {
 			return protocol.Message{}, err
 		}
-		if message.ID == expectedID {
+		if protocol.SameID(message.ID, expectedID) {
 			return message, nil
 		}
 	}
@@ -194,9 +268,22 @@ func (p *Process) Exited() bool {
 
 func (p *Process) Close() error {
 	p.closeOnce.Do(func() {
-		_ = p.stdin.Close()
-		_ = p.stdout.Close()
-		_ = platform.StopProcessTree(p.cmd)
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+		}
+		if p.stdout != nil {
+			_ = p.stdout.Close()
+		}
+		if p.cmd != nil {
+			_ = platform.StopProcessTree(p.cmd)
+		}
+		select {
+		case <-p.done:
+		default:
+			if p.cmd == nil {
+				close(p.done)
+			}
+		}
 	})
 	return nil
 }
@@ -210,7 +297,7 @@ func WriteJSONLine(writer io.Writer, value protocol.Message) error {
 	return err
 }
 
-func readJSONLine(reader *bufio.Reader, timeout time.Duration) (protocol.Message, error) {
+func readJSONLine(reader *bufio.Reader, timeout time.Duration, done <-chan struct{}) (protocol.Message, error) {
 	result := make(chan struct {
 		message protocol.Message
 		err     error
@@ -234,10 +321,15 @@ func readJSONLine(reader *bufio.Reader, timeout time.Duration) (protocol.Message
 		}{message: message, err: err}
 	}()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case response := <-result:
 		return response.message, response.err
-	case <-time.After(timeout):
+	case <-done:
+		return protocol.Message{}, errors.New("MCP process exited")
+	case <-timer.C:
 		return protocol.Message{}, errors.New("timed out")
 	}
 }

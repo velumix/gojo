@@ -3,7 +3,9 @@ $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $binaryPath = Join-Path $projectDir 'gojo.exe'
 
-go build -buildvcs=false -ldflags '-H=windowsgui' -o $binaryPath $projectDir
+& (Join-Path $projectDir 'tools\stop-installed-gojo.ps1') -InstallDir $projectDir
+
+go build -buildvcs=false -trimpath -ldflags '-H=windowsgui' -o $binaryPath $projectDir
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $binaryPath)) {
     throw 'Gojo build failed or the executable was removed. Automatic startup was not installed.'
 }
@@ -21,6 +23,7 @@ $shortcutPath = Join-Path $startupDir 'Gojo.lnk'
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $binaryPath
+$shortcut.Arguments = '--watch'
 $shortcut.WorkingDirectory = $projectDir
 $shortcut.WindowStyle = 7
 $shortcut.Save()

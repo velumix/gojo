@@ -8,30 +8,41 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/velumix/gojo/internal/protocol"
 )
 
 type Proxy struct {
-	process   *Process
-	handler   protocol.ToolHandler
-	outputMu  sync.Mutex
-	writeMu   sync.Mutex
-	listMu    sync.Mutex
-	listIDs   map[int]struct{}
-	pendingMu sync.Mutex
-	pending   map[int]chan protocol.Message
-	nextID    int
+	procMu          sync.RWMutex
+	process         *Process
+	factory         func() (*Process, error)
+	reconnectDelay  time.Duration
+	handler         protocol.ToolHandler
+	outputMu        sync.Mutex
+	writeMu         sync.Mutex
+	listMu          sync.Mutex
+	listIDs         map[string]struct{}
+	pendingMu       sync.Mutex
+	pending         map[string]chan protocol.Message
+	nextID          int
+	initMu          sync.Mutex
+	initParams      json.RawMessage
+	seenInit        bool
+	seenInitialized bool
+	clientClosed    atomic.Bool
+	wg              sync.WaitGroup
 }
 
 func NewProxy(process *Process, handler protocol.ToolHandler) *Proxy {
 	return &Proxy{
-		process: process,
-		handler: handler,
-		listIDs: make(map[int]struct{}),
-		pending: make(map[int]chan protocol.Message),
-		nextID:  -1,
+		process:        process,
+		reconnectDelay: 2 * time.Second,
+		handler:        handler,
+		listIDs:        make(map[string]struct{}),
+		pending:        make(map[string]chan protocol.Message),
+		nextID:         -1,
 	}
 }
 
@@ -39,8 +50,27 @@ func (p *Proxy) SetHandler(handler protocol.ToolHandler) {
 	p.handler = handler
 }
 
+// SetProcessFactory enables automatic upstream reconnection when Roblox's
+// mcp.bat exits mid-session (for example when Studio restarts).
+func (p *Proxy) SetProcessFactory(factory func() (*Process, error)) {
+	p.factory = factory
+}
+
+func (p *Proxy) currentProcess() *Process {
+	p.procMu.RLock()
+	defer p.procMu.RUnlock()
+	return p.process
+}
+
+func (p *Proxy) setProcess(proc *Process) {
+	p.procMu.Lock()
+	p.process = proc
+	p.procMu.Unlock()
+}
+
 func (p *Proxy) CallTool(name string, arguments map[string]any) (protocol.ToolResult, error) {
-	if p.process == nil {
+	proc := p.currentProcess()
+	if proc == nil {
 		return protocol.ToolResult{}, errors.New("MCP process is unavailable")
 	}
 
@@ -57,16 +87,17 @@ func (p *Proxy) CallTool(name string, arguments map[string]any) (protocol.ToolRe
 	}
 
 	p.pendingMu.Lock()
-	id := p.nextID
+	rawID := protocol.IntID(p.nextID)
 	p.nextID--
+	key := protocol.IDKey(rawID)
 	responseCh := make(chan protocol.Message, 1)
-	p.pending[id] = responseCh
+	p.pending[key] = responseCh
 	p.pendingMu.Unlock()
-	defer p.removePending(id)
+	defer p.removePending(key)
 
 	if err := p.writeNativeMessage(protocol.Message{
 		JSONRPC: "2.0",
-		ID:      id,
+		ID:      rawID,
 		Method:  "tools/call",
 		Params:  params,
 	}); err != nil {
@@ -78,7 +109,7 @@ func (p *Proxy) CallTool(name string, arguments map[string]any) (protocol.ToolRe
 	select {
 	case response := <-responseCh:
 		return parseToolResult(name, response)
-	case <-p.process.done:
+	case <-proc.done:
 		return protocol.ToolResult{}, fmt.Errorf("%s stopped before returning a response", name)
 	case <-timer.C:
 		return protocol.ToolResult{}, fmt.Errorf("%s timed out", name)
@@ -93,36 +124,67 @@ func (p *Proxy) Run(input io.Reader, output io.Writer) error {
 	go func() {
 		results <- p.relayInput(input, output)
 	}()
-	return <-results
+	err := <-results
+	p.wg.Wait()
+	return err
 }
 
 func (p *Proxy) relayInput(input io.Reader, output io.Writer) error {
-	defer p.process.stdin.Close()
+	defer func() {
+		p.clientClosed.Store(true)
+		if proc := p.currentProcess(); proc != nil && proc.stdin != nil {
+			_ = proc.stdin.Close()
+		}
+	}()
 
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Bytes()
+		line := append([]byte(nil), scanner.Bytes()...)
 		var message protocol.Message
 		_ = json.Unmarshal(line, &message)
 
-		if message.Method == "tools/list" {
+		switch message.Method {
+		case "initialize":
+			p.initMu.Lock()
+			p.initParams = append(json.RawMessage(nil), message.Params...)
+			p.seenInit = true
+			p.initMu.Unlock()
+		case "notifications/initialized":
+			p.initMu.Lock()
+			p.seenInitialized = true
+			p.initMu.Unlock()
+		case "tools/list":
 			p.rememberListRequest(message.ID)
-		}
-
-		if message.Method == "tools/call" {
+		case "tools/call":
 			name, arguments, ok := parseToolCall(message.Params)
 			if ok && p.handler != nil && p.handler.Handles(name) {
 				log.Printf("MCP tool call: %s", name)
-				p.handleCustomCall(message.ID, name, arguments, output)
+				reqID := append(json.RawMessage(nil), message.ID...)
+				p.wg.Add(1)
+				go func() {
+					defer p.wg.Done()
+					p.handleCustomCall(reqID, name, arguments, output)
+				}()
 				continue
 			}
 		}
 
 		logMCPRequest(line)
-		forwarded := append(append([]byte(nil), line...), '\n')
+		forwarded := append(line, '\n')
 		if err := p.writeNative(forwarded); err != nil {
-			return err
+			if p.factory == nil || p.clientClosed.Load() {
+				return err
+			}
+			// Upstream may be reconnecting; return a JSON-RPC error for requests
+			// so the client stays alive instead of dropping the whole session.
+			if protocol.IDKey(message.ID) != "" {
+				p.writeOutput(output, mustJSONLine(protocol.Message{
+					JSONRPC: "2.0",
+					ID:      message.ID,
+					Error:   &protocol.RPCError{Code: -32000, Message: "Roblox Studio MCP is reconnecting; please retry"},
+				}))
+			}
 		}
 	}
 	return scanner.Err()
@@ -130,27 +192,85 @@ func (p *Proxy) relayInput(input io.Reader, output io.Writer) error {
 
 func (p *Proxy) relayOutput(output io.Writer) error {
 	for {
-		line, err := p.process.reader.ReadBytes('\n')
+		proc := p.currentProcess()
+		if proc == nil {
+			if p.factory == nil || p.clientClosed.Load() {
+				return io.EOF
+			}
+			if !p.reconnect() {
+				return io.EOF
+			}
+			continue
+		}
+
+		line, err := proc.reader.ReadBytes('\n')
 		if len(line) > 0 {
 			var message protocol.Message
 			if json.Unmarshal(line, &message) == nil && p.deliverPending(message) {
-				if err != nil {
-					return err
+				if err == nil {
+					continue
 				}
-				continue
+			} else {
+				p.writeOutput(output, p.mergeToolList(line))
 			}
-			p.writeOutput(output, p.mergeToolList(line))
 		}
 		if err != nil {
-			return err
+			p.failAllPending("Roblox MCP disconnected")
+			if p.factory == nil || p.clientClosed.Load() {
+				return err
+			}
+			log.Printf("Roblox MCP stream ended (%v); attempting auto-reconnect", err)
+			_ = proc.Close()
+			p.setProcess(nil)
+			if !p.reconnect() {
+				return err
+			}
 		}
 	}
+}
+
+func (p *Proxy) reconnect() bool {
+	delay := p.reconnectDelay
+	if delay <= 0 {
+		delay = 2 * time.Second
+	}
+	for !p.clientClosed.Load() {
+		nextProc, err := p.factory()
+		if err == nil {
+			p.initMu.Lock()
+			needInit := p.seenInit
+			params := append(json.RawMessage(nil), p.initParams...)
+			sendInitialized := p.seenInitialized
+			p.initMu.Unlock()
+
+			if needInit {
+				if initErr := nextProc.InitializeWithParams(params, sendInitialized); initErr != nil {
+					log.Printf("Roblox MCP reconnect handshake failed: %v", initErr)
+					_ = nextProc.Close()
+					err = initErr
+				}
+			}
+			if err == nil {
+				p.setProcess(nextProc)
+				log.Println("Roblox MCP reconnected")
+				return true
+			}
+		} else {
+			log.Printf("Roblox MCP reconnect launch failed: %v", err)
+		}
+		time.Sleep(delay)
+	}
+	return false
 }
 
 func (p *Proxy) writeNative(line []byte) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	_, err := p.process.stdin.Write(line)
+	proc := p.currentProcess()
+	if proc == nil || proc.stdin == nil {
+		return errors.New("MCP process is unavailable")
+	}
+	_, err := proc.stdin.Write(line)
 	return err
 }
 
@@ -163,10 +283,14 @@ func (p *Proxy) writeNativeMessage(message protocol.Message) error {
 }
 
 func (p *Proxy) deliverPending(message protocol.Message) bool {
+	key := protocol.IDKey(message.ID)
+	if key == "" {
+		return false
+	}
 	p.pendingMu.Lock()
-	responseCh, ok := p.pending[message.ID]
+	responseCh, ok := p.pending[key]
 	if ok {
-		delete(p.pending, message.ID)
+		delete(p.pending, key)
 	}
 	p.pendingMu.Unlock()
 	if !ok {
@@ -176,13 +300,25 @@ func (p *Proxy) deliverPending(message protocol.Message) bool {
 	return true
 }
 
-func (p *Proxy) removePending(id int) {
+func (p *Proxy) failAllPending(reason string) {
 	p.pendingMu.Lock()
-	delete(p.pending, id)
+	defer p.pendingMu.Unlock()
+	for key, ch := range p.pending {
+		ch <- protocol.Message{
+			JSONRPC: "2.0",
+			Error:   &protocol.RPCError{Code: -32000, Message: reason},
+		}
+		delete(p.pending, key)
+	}
+}
+
+func (p *Proxy) removePending(key string) {
+	p.pendingMu.Lock()
+	delete(p.pending, key)
 	p.pendingMu.Unlock()
 }
 
-func (p *Proxy) handleCustomCall(id int, name string, arguments map[string]any, output io.Writer) {
+func (p *Proxy) handleCustomCall(id json.RawMessage, name string, arguments map[string]any, output io.Writer) {
 	result, err := p.handler.Call(name, arguments)
 	if err != nil {
 		result = protocol.TextResult(err.Error(), true)
@@ -208,8 +344,7 @@ func (p *Proxy) mergeToolList(line []byte) []byte {
 	if err := json.Unmarshal(line, &envelope); err != nil {
 		return line
 	}
-	var id int
-	if err := json.Unmarshal(envelope["id"], &id); err != nil || !p.takeListRequest(id) {
+	if !p.takeListRequest(envelope["id"]) {
 		return line
 	}
 
@@ -219,7 +354,18 @@ func (p *Proxy) mergeToolList(line []byte) []byte {
 	if err := json.Unmarshal(envelope["result"], &result); err != nil {
 		return line
 	}
-	result.Tools = append(result.Tools, p.handler.Definitions()...)
+
+	existing := make(map[string]struct{}, len(result.Tools))
+	for _, t := range result.Tools {
+		existing[t.Name] = struct{}{}
+	}
+	for _, def := range p.handler.Definitions() {
+		if _, dup := existing[def.Name]; dup {
+			continue
+		}
+		result.Tools = append(result.Tools, def)
+	}
+
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return line
@@ -238,19 +384,27 @@ func (p *Proxy) writeOutput(output io.Writer, line []byte) {
 	_, _ = output.Write(line)
 }
 
-func (p *Proxy) rememberListRequest(id int) {
+func (p *Proxy) rememberListRequest(id json.RawMessage) {
+	key := protocol.IDKey(id)
+	if key == "" {
+		return
+	}
 	p.listMu.Lock()
 	defer p.listMu.Unlock()
-	p.listIDs[id] = struct{}{}
+	p.listIDs[key] = struct{}{}
 }
 
-func (p *Proxy) takeListRequest(id int) bool {
-	p.listMu.Lock()
-	defer p.listMu.Unlock()
-	if _, ok := p.listIDs[id]; !ok {
+func (p *Proxy) takeListRequest(id json.RawMessage) bool {
+	key := protocol.IDKey(id)
+	if key == "" {
 		return false
 	}
-	delete(p.listIDs, id)
+	p.listMu.Lock()
+	defer p.listMu.Unlock()
+	if _, ok := p.listIDs[key]; !ok {
+		return false
+	}
+	delete(p.listIDs, key)
 	return true
 }
 

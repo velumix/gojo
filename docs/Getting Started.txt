@@ -1,14 +1,23 @@
 GOJO - GETTING STARTED
 
-Gojo runs quietly in the background. It does not have a main window.
+Gojo runs quietly in your Windows system tray when watching Roblox Studio.
 
 1. Open Roblox Studio.
-2. In your MCP client, add a server named Gojo and set its command to the
-   full path of gojo.exe in your Gojo installation folder.
-3. Restart the MCP client. Gojo will expose Roblox Studio's MCP tools and
-   the pull_roblox_scripts tool.
+2. Run `gojo --setup` in PowerShell to auto-register Gojo in detected MCP
+   clients (Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, Codex),
+   or right-click the Gojo tray icon and choose "Copy MCP Config JSON".
+3. Run `gojo --doctor` to verify Roblox mcp.bat, Studio connectivity, and tools.
+4. Restart your MCP client. Gojo exposes Roblox Studio's native MCP tools plus
+   8 Gojo tools:
+   - pull_roblox_scripts (with Rojo default.project.json, sourcemap.json, *.meta.json)
+   - diff_roblox_scripts
+   - push_roblox_scripts (Ctrl+Z undoable in Studio)
+   - inspect_place_tree
+   - search_roblox_scripts
+   - run_luau_file
+   - snapshot_roblox_scripts / restore_roblox_scripts
 
-Example MCP client configuration:
+Example manual MCP client configuration:
 
 {
   "mcpServers": {
@@ -18,12 +27,23 @@ Example MCP client configuration:
   }
 }
 
-Replace YOUR_NAME with your Windows user name. If you chose a different
-installation folder, use that path instead. The installer also displays the
-exact command path for copying.
+CLI quick reference:
+  gojo pull ./roblox-place
+  gojo diff ./roblox-place
+  gojo push ./roblox-place --dry-run
+  gojo sync ./roblox-place
+  gojo tree --scripts-only
+  gojo search "RemoteEvent"
+  gojo run ./script.luau
+  gojo snapshot . --label backup
+  gojo restore . --snapshot latest
+  gojo studios
+  gojo doctor
+  gojo setup
+  gojo update
+  gojo logs
 
-The optional watcher starts when you sign in and connects to Roblox Studio
-when it opens. Gojo writes its log to %LOCALAPPDATA%\Gojo\gojo.log.
+Gojo checks GitHub Releases automatically in --watch mode (or click
+"Check for Updates" in the system tray menu / run `gojo update`).
 
-To remove Gojo, open Windows Settings > Apps > Installed apps and uninstall
-Gojo. You can also use the Uninstall Gojo shortcut in the Start menu.
+Logs are written to %LOCALAPPDATA%\Gojo\gojo.log.

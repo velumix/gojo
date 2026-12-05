@@ -1,6 +1,6 @@
 param(
     [ValidateNotNullOrEmpty()]
-    [string]$Version = '0.1.0'
+    [string]$Version = '0.2.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +57,13 @@ try {
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $installerPath) -Force | Out-Null
     Copy-Item -LiteralPath $stagedInstaller -Destination $installerPath -Force
+    $standalonePath = Join-Path $projectDir 'dist\gojo-windows-amd64.exe'
+    Copy-Item -LiteralPath $binaryPath -Destination $standalonePath -Force
+    $checksumLines = @(
+        "$((Get-FileHash -Algorithm SHA256 -LiteralPath $standalonePath).Hash.ToLowerInvariant())  gojo-windows-amd64.exe"
+        "$((Get-FileHash -Algorithm SHA256 -LiteralPath $installerPath).Hash.ToLowerInvariant())  $installerName"
+    )
+    Set-Content -LiteralPath (Join-Path $projectDir 'dist\checksums.txt') -Value $checksumLines -Encoding Ascii
 }
 finally {
     Pop-Location
@@ -67,3 +74,5 @@ if (-not (Test-Path -LiteralPath $installerPath)) {
     throw "Installer was not created: $installerPath"
 }
 Write-Host "Installer: $installerPath"
+Write-Host "Standalone binary: $(Join-Path $projectDir 'dist\gojo-windows-amd64.exe')"
+Write-Host "Checksums: $(Join-Path $projectDir 'dist\checksums.txt')"

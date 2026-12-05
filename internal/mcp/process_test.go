@@ -10,7 +10,7 @@ import (
 
 func TestWriteJSONLine(t *testing.T) {
 	var output bytes.Buffer
-	message := protocol.Message{JSONRPC: "2.0", ID: 1, Method: "initialize"}
+	message := protocol.Message{JSONRPC: "2.0", ID: protocol.IntID(1), Method: "initialize"}
 	if err := WriteJSONLine(&output, message); err != nil {
 		t.Fatal(err)
 	}
@@ -19,7 +19,7 @@ func TestWriteJSONLine(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Method != "initialize" || decoded.ID != 1 {
+	if decoded.Method != "initialize" || !protocol.SameID(decoded.ID, protocol.IntID(1)) {
 		t.Fatalf("decoded message = %#v", decoded)
 	}
 }

@@ -1,81 +1,35 @@
 package banner
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
-	"time"
 
 	"github.com/velumix/gojo/internal/protocol"
+	"github.com/velumix/gojo/internal/studio"
 )
 
-const (
-	attempts   = 5
-	retryDelay = time.Second
-	width      = 56
-)
-
-type studio struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
+const width = 56
 
 func Print(caller protocol.ToolCaller) error {
-	var target studio
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		result, err := caller.CallTool("list_roblox_studios", map[string]any{})
-		if err == nil {
-			target, err = parseStudios(result)
-		}
-		if err == nil {
-			break
-		}
-		lastErr = err
-		if attempt < attempts-1 {
-			time.Sleep(retryDelay)
-		}
-	}
-	if target.ID == "" {
-		if lastErr == nil {
-			lastErr = errors.New("no connected Studio instance")
-		}
-		return lastErr
-	}
+	_, err := PrintWithTarget(caller)
+	return err
+}
 
-	_, err := caller.CallTool("execute_luau", map[string]any{
+func PrintWithTarget(caller protocol.ToolCaller) (string, error) {
+	studios, err := studio.ListStudios(caller)
+	if err != nil {
+		return "", err
+	}
+	if len(studios) == 0 {
+		return "", errors.New("no connected Studio instance")
+	}
+	target := studios[0]
+	_, err = caller.CallTool("execute_luau", map[string]any{
 		"code":           code(target.Name),
 		"datamodel_type": "Edit",
 		"studio_id":      target.ID,
 	})
-	return err
-}
-
-func parseStudios(result protocol.ToolResult) (studio, error) {
-	text, err := firstText(result)
-	if err != nil {
-		return studio{}, err
-	}
-	var listing struct {
-		Studios []studio `json:"studios"`
-	}
-	if err := json.Unmarshal([]byte(text), &listing); err != nil {
-		return studio{}, fmt.Errorf("parse Studio details: %w", err)
-	}
-	if len(listing.Studios) == 0 {
-		return studio{}, errors.New("no connected Studio instance")
-	}
-	return listing.Studios[0], nil
-}
-
-func firstText(result protocol.ToolResult) (string, error) {
-	for _, content := range result.Content {
-		if content.Type == "text" && content.Text != "" {
-			return content.Text, nil
-		}
-	}
-	return "", errors.New("Studio response was empty")
+	return target.Name, err
 }
 
 func code(studioName string) string {
