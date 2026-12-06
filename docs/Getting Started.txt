@@ -1,14 +1,26 @@
-GOJO - GETTING STARTED
+GOJO - GETTING STARTED (v0.3.0 Native Rust Desktop App)
 
-Gojo runs quietly in your Windows system tray when watching Roblox Studio.
+Gojo is a standalone native Rust desktop app, background tray watcher,
+two-way Luau sync engine, and MCP proxy for Roblox Studio.
 
-1. Open Roblox Studio.
-2. Run `gojo --setup` in PowerShell to auto-register Gojo in detected MCP
-   clients (Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, Codex),
-   or right-click the Gojo tray icon and choose "Copy MCP Config JSON".
-3. Run `gojo --doctor` to verify Roblox mcp.bat, Studio connectivity, and tools.
-4. Restart your MCP client. Gojo exposes Roblox Studio's native MCP tools plus
-   8 Gojo tools:
+1. Double-click gojo.exe (or open "Gojo Desktop App" from the Start Menu)
+   to launch the full standalone desktop UI:
+   - Dashboard: Live Roblox Studio connection, tool counts, quick actions, logs
+   - Two-Way Sync: Pull, inline Diff, Ctrl+Z Push, and real-time Live Sync
+   - Place Explorer: Interactive Roblox DataModel hierarchy tree
+   - Script Search: Search all Studio scripts directly inside Studio
+   - Run Luau: Edit or load .luau files and run them in Edit/Play DataModel
+   - Snapshots: Timestamped Studio script backups and 1-click Restore
+   - MCP & Doctor: 1-click MCP client registration, Doctor checks, auto-updater
+
+2. Or configure MCP clients from the CLI:
+   - Run `gojo setup` to auto-register Gojo in detected MCP clients
+     (Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, Codex).
+   - Run `gojo doctor` to verify Roblox mcp.bat, Studio connectivity, and tools.
+
+3. When an MCP client launches gojo.exe over piped stdio (or `gojo --mcp`),
+   Gojo runs as an MCP server exposing Roblox Studio's native MCP tools plus
+   8 built-in Gojo tools:
    - pull_roblox_scripts (with Rojo default.project.json, sourcemap.json, *.meta.json)
    - diff_roblox_scripts
    - push_roblox_scripts (Ctrl+Z undoable in Studio)
@@ -28,6 +40,9 @@ Example manual MCP client configuration:
 }
 
 CLI quick reference:
+  gojo --app
+  gojo --mcp
+  gojo --watch
   gojo pull ./roblox-place
   gojo diff ./roblox-place
   gojo push ./roblox-place --dry-run
@@ -42,8 +57,5 @@ CLI quick reference:
   gojo setup
   gojo update
   gojo logs
-
-Gojo checks GitHub Releases automatically in --watch mode (or click
-"Check for Updates" in the system tray menu / run `gojo update`).
 
 Logs are written to %LOCALAPPDATA%\Gojo\gojo.log.

@@ -9,7 +9,7 @@
   #define MyStartupName "Gojo"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 #define MyAppPublisher "velumix"
 #define MyAppExeName "gojo.exe"
@@ -53,16 +53,19 @@ Source: "tools\stop-installed-gojo.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]
 Name: "autostart"; Description: "Start the Gojo watcher when I sign in"; Flags: checkedonce
+Name: "desktopicon"; Description: "Create a Desktop shortcut for the Gojo Desktop App"; Flags: unchecked
 
 [Icons]
 Name: "{userstartup}\{#MyStartupName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--watch"; WorkingDir: "{app}"; Tasks: autostart
+Name: "{group}\Gojo Desktop App"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{autodesktop}\Gojo"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 Name: "{group}\Getting Started"; Filename: "{app}\Getting Started.txt"
 Name: "{group}\Gojo installation folder"; Filename: "{app}"
 Name: "{group}\Uninstall Gojo"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--watch"; Description: "Start the Gojo watcher now"; Flags: nowait postinstall skipifsilent; Tasks: autostart
-Filename: "{app}\Getting Started.txt"; Description: "Open the getting started guide"; Flags: postinstall shellexec skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--app"; Description: "Launch the Gojo Desktop App now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--watch"; Description: "Start the Gojo background watcher"; Flags: nowait postinstall skipifsilent; Tasks: autostart
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\stop-installed-gojo.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: stop-installed-gojo

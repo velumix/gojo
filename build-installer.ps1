@@ -1,6 +1,6 @@
 param(
     [ValidateNotNullOrEmpty()]
-    [string]$Version = '0.2.0'
+    [string]$Version = '0.3.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,9 +14,9 @@ if (-not $stagePath.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgno
     throw 'The installer staging directory must be inside the temporary directory.'
 }
 
-$go = Get-Command go -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
-if (-not $go) {
-    throw 'Go was not found. Install Go 1.22 or newer and add it to PATH.'
+$cargo = Get-Command cargo -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+if (-not $cargo) {
+    throw 'Cargo was not found. Install Rust (rustup) and add Cargo to PATH.'
 }
 
 $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
@@ -43,12 +43,16 @@ $installerName = "Gojo-Setup-$Version-win64.exe"
 $installerPath = Join-Path $projectDir "dist\$installerName"
 Push-Location $projectDir
 try {
-    $env:GOOS = 'windows'
-    $env:GOARCH = 'amd64'
-    & $go test ./...
-    if ($LASTEXITCODE -ne 0) { throw 'Go tests failed.' }
-    & $go build -buildvcs=false -trimpath -ldflags '-H=windowsgui' -o $binaryPath .
-    if ($LASTEXITCODE -ne 0) { throw 'Go build failed.' }
+    & $cargo test
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo tests failed.' }
+    & $cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo release build failed.' }
+    $releaseExe = Join-Path $projectDir 'target\release\gojo.exe'
+    if (-not (Test-Path -LiteralPath $releaseExe)) {
+        throw "Release binary was not created: $releaseExe"
+    }
+    Copy-Item -LiteralPath $releaseExe -Destination $binaryPath -Force
+
     & $iscc "/DMyAppVersion=$Version" "/O$stageDir" $installerScript
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed.' }
     $stagedInstaller = Join-Path $stageDir $installerName

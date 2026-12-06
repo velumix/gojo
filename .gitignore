@@ -9,6 +9,7 @@
 /bin/
 /build/
 /dist/
+/target/
 
 # IDE and editor files
 .idea/
